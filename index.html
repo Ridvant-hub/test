@@ -1,0 +1,822 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Train Prototype</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #121212; color: #fff; font-family: Arial, sans-serif; }
+    #root { min-height: 100%; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 12px; padding: 20px; box-sizing: border-box; text-align: center; }
+    #unity-container, #fallback-container { width: min(1280px, 95vw); height: min(720px, 65vh); background: #000; display: none; position: relative; border-radius: 10px; overflow: hidden; }
+    #unity-canvas, #fallback-canvas { width: 100%; height: 100%; background: #000; }
+    .hint { opacity: 0.86; max-width: 760px; line-height: 1.45; }
+    code { background: rgba(255,255,255,.12); padding: 2px 6px; border-radius: 4px; }
+    #hud { position: absolute; inset: 0; pointer-events: none; color: #fff; }
+    #hud-top { position: absolute; left: 12px; top: 12px; font-size: 18px; text-shadow: 0 2px 4px rgba(0,0,0,.65); text-align: left; }
+    #add-wagon { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); pointer-events: auto; border: 0; border-radius: 8px; padding: 10px 16px; font-size: 16px; cursor: pointer; background: #26a96c; color: #fff; }
+    #add-wagon:disabled { background: #555; cursor: default; }
+  </style>
+</head>
+<body>
+  <div id="root">
+    <h1>Train Prototype</h1>
+    <div id="unity-container"><canvas id="unity-canvas"></canvas></div>
+    <div id="fallback-container">
+      <canvas id="fallback-canvas" width="1280" height="720"></canvas>
+      <div id="hud">
+        <div id="hud-top">
+          <div id="passengers-text">Passengers: 0</div>
+          <div id="wagons-text">Wagons: 2/5</div>
+        </div>
+        <button id="add-wagon">Add Wagon</button>
+      </div>
+    </div>
+    <p id="status" class="hint">Checking for Unity WebGL build...</p>
+    <p class="hint">If build is not found, create Unity WebGL build and place output files into <code>Build/</code> folder near this <code>index.html</code>.</p>
+  </div>
+  <script>
+    function startFallback() {
+      const status = document.getElementById("status");
+      const fallback = document.getElementById("fallback-container");
+      const canvas = document.getElementById("fallback-canvas");
+      const ctx = canvas.getContext("2d");
+      const addBtn = document.getElementById("add-wagon");
+      const passengersText = document.getElementById("passengers-text");
+      const wagonsText = document.getElementById("wagons-text");
+      fallback.style.display = "block";
+      status.textContent = "Демо: левая кнопка / палец — вперёд, правая кнопка — назад.";
+
+      const s = {
+        cx: 640,
+        cy: 360,
+        r: 220,
+        ang: 0,
+        move: 1.3,
+        moving: false,
+        moveDir: 1,
+        wagons: 2,
+        maxWagons: 5,
+        spacing: 0.18,
+        inTrain: 0,
+        stAng: Math.PI / 4,
+        waiting: [],
+        spawnT: 0,
+        spawnI: 2,
+        maxWaiting: 10,
+        swayZ: [],
+        boardT: 0,
+        trackGauge: 18,
+        railRInner: 0,
+        railROuter: 0,
+        camX: null,
+        camY: null,
+        camLerp: 5.5
+      };
+      s.railRInner = s.r - s.trackGauge * 0.5;
+      s.railROuter = s.r + s.trackGauge * 0.5;
+      const hud = () => { passengersText.textContent = `Passengers: ${s.inTrain}`; wagonsText.textContent = `Wagons: ${s.wagons}/${s.maxWagons}`; addBtn.disabled = s.wagons >= s.maxWagons; };
+      hud();
+      addBtn.addEventListener("click", () => { if (s.wagons < s.maxWagons) { s.wagons++; hud(); } });
+
+      const btn = { left: false, right: false, touch: false };
+      function recomputeDrive() {
+        if (btn.touch) {
+          s.moving = true;
+          s.moveDir = 1;
+        } else if (btn.left || btn.right) {
+          s.moving = true;
+          s.moveDir = btn.right && !btn.left ? -1 : 1;
+        } else {
+          s.moving = false;
+          s.moveDir = 1;
+        }
+      }
+      function onCanvasPointerDown(e) {
+        if (e.pointerType === "touch") {
+          btn.touch = true;
+        } else if (e.button === 0) {
+          btn.left = true;
+        } else if (e.button === 2) {
+          btn.right = true;
+        } else {
+          return;
+        }
+        try {
+          canvas.setPointerCapture(e.pointerId);
+        } catch (_) {}
+        recomputeDrive();
+        e.preventDefault();
+      }
+      function onPointerUpGlobal(e) {
+        if (e.pointerType === "touch") {
+          btn.touch = false;
+        } else if (e.button === 0) {
+          btn.left = false;
+        } else if (e.button === 2) {
+          btn.right = false;
+        } else {
+          return;
+        }
+        recomputeDrive();
+      }
+      canvas.addEventListener("pointerdown", onCanvasPointerDown);
+      canvas.addEventListener("pointercancel", onPointerUpGlobal);
+      canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+      window.addEventListener("pointerup", onPointerUpGlobal);
+      window.addEventListener("pointercancel", onPointerUpGlobal);
+
+      const spawnPassenger = () => {
+        if (s.waiting.length >= s.maxWaiting) return;
+        const sx = s.cx + Math.cos(s.stAng) * (s.r + 90);
+        const sy = s.cy + Math.sin(s.stAng) * (s.r + 90);
+        const jacketHue = Math.random() * 360;
+        s.waiting.push({
+          x: sx + (Math.random() - 0.5) * 88,
+          y: sy + (Math.random() - 0.5) * 52,
+          boarding: false,
+          jacket: `hsl(${jacketHue}, ${38 + Math.random() * 28}%, ${38 + Math.random() * 22}%)`,
+          pants: `hsl(${220 + Math.random() * 45}, ${18 + Math.random() * 15}%, ${28 + Math.random() * 18}%)`,
+          skin: `hsl(${28 + Math.random() * 15}, ${42 + Math.random() * 22}%, ${72 + Math.random() * 12}%)`,
+          hair: Math.random() < 0.55 ? `hsl(${15 + Math.random() * 40}, ${35 + Math.random() * 30}%, ${22 + Math.random() * 28}%)` : null,
+          bob: Math.random() * Math.PI * 2,
+          scale: 0.92 + Math.random() * 0.12
+        });
+      };
+
+      const SWAY_AMP = 2;
+      const SWAY_FREQ = 2;
+      const SWAY_RETURN = 7;
+
+      const update = (dt) => {
+        if (s.moving) { s.ang += s.move * dt * s.moveDir; }
+        const n = s.wagons;
+        const prev = s.swayZ || [];
+        if (!s.swayZ || s.swayZ.length !== n) {
+          s.swayZ = Array.from({ length: n }, (_, i) => prev[i] ?? 0);
+        }
+        const t = performance.now() / 1000;
+        for (let i = 0; i < n; i++) {
+          const sign = i % 2 === 0 ? -1 : 1;
+          const target = s.moving ? sign * SWAY_AMP * Math.sin(t * SWAY_FREQ) : 0;
+          s.swayZ[i] += (target - s.swayZ[i]) * Math.min(1, dt * SWAY_RETURN);
+        }
+        for (let k = 0; k < s.waiting.length; k++) {
+          const pp = s.waiting[k];
+          pp.bob = (pp.bob || 0) + dt * (pp.boarding ? 14 : 5);
+        }
+        s.spawnT += dt;
+        if (s.spawnT >= s.spawnI) { s.spawnT = 0; spawnPassenger(); }
+        const tx = s.cx + Math.cos(s.ang) * s.r, ty = s.cy + Math.sin(s.ang) * s.r;
+        const sx = s.cx + Math.cos(s.stAng) * s.r, sy = s.cy + Math.sin(s.stAng) * s.r;
+        if (!s.moving && Math.hypot(tx - sx, ty - sy) < 65 && s.waiting.length > 0) {
+          s.boardT += dt;
+          if (s.boardT >= 0.14) { s.boardT = 0; s.waiting[0].boarding = true; s.waiting[0].tx = tx; s.waiting[0].ty = ty; }
+        } else s.boardT = 0;
+        for (let i = s.waiting.length - 1; i >= 0; i--) {
+          const p = s.waiting[i]; if (!p.boarding) continue;
+          const dx = p.tx - p.x, dy = p.ty - p.y, d = Math.hypot(dx, dy);
+          if (d < 12) { s.waiting.splice(i, 1); s.inTrain++; hud(); continue; }
+          p.x += dx / Math.max(0.001, d) * 120 * dt; p.y += dy / Math.max(0.001, d) * 120 * dt;
+        }
+
+        const headX = s.cx + Math.cos(s.ang) * s.r;
+        const headY = s.cy + Math.sin(s.ang) * s.r;
+        if (s.camX == null || s.camY == null) {
+          s.camX = headX;
+          s.camY = headY;
+        } else {
+          const k = Math.min(1, dt * s.camLerp);
+          s.camX += (headX - s.camX) * k;
+          s.camY += (headY - s.camY) * k;
+        }
+      };
+
+      function drawGrass() {
+        const ox = s.camX ?? s.cx;
+        const oy = s.camY ?? s.cy;
+        const pad = 900;
+        const g = ctx.createRadialGradient(ox, oy - 120, 50, ox, oy + 80, 720);
+        g.addColorStop(0, "#7bc869");
+        g.addColorStop(0.35, "#52a848");
+        g.addColorStop(1, "#356d32");
+        ctx.fillStyle = g;
+        ctx.fillRect(ox - pad, oy - pad, pad * 2, pad * 2);
+        ctx.save();
+        ctx.globalAlpha = 0.14;
+        const frac = (v) => ((v % 1) + 1) % 1;
+        for (let i = 0; i < 2200; i++) {
+          const gx = frac(Math.sin(i * 12.9898 + i * 7.23) * 43758.5453);
+          const gy = frac(Math.cos(i * 78.233 + i * 3.17) * 23421.4242);
+          const px = ox - canvas.width * 0.6 + gx * canvas.width * 1.2;
+          const py = oy - canvas.height * 0.6 + gy * canvas.height * 1.2;
+          ctx.fillStyle = i % 3 === 0 ? "#2d5a28" : i % 3 === 1 ? "#7ddf72" : "#4a8f44";
+          ctx.fillRect(px, py, 2 + (i % 2), 2 + (i % 3));
+        }
+        ctx.restore();
+      }
+
+      function drawBallastAndSleepers() {
+        const inner = s.r - 36;
+        const outer = s.r + 36;
+        ctx.save();
+        ctx.strokeStyle = "rgba(45,38,32,0.5)";
+        ctx.lineWidth = outer - inner;
+        ctx.beginPath();
+        ctx.arc(s.cx, s.cy, (inner + outer) * 0.5, 0, Math.PI * 2);
+        ctx.stroke();
+        const ballastGrad = ctx.createRadialGradient(s.cx, s.cy, s.r - 36, s.cx, s.cy, s.r + 36);
+        ballastGrad.addColorStop(0, "rgba(110,98,88,0.72)");
+        ballastGrad.addColorStop(0.5, "rgba(85,76,68,0.68)");
+        ballastGrad.addColorStop(1, "rgba(62,54,48,0.65)");
+        ctx.strokeStyle = ballastGrad;
+        ctx.lineWidth = outer - inner - 6;
+        ctx.beginPath();
+        ctx.arc(s.cx, s.cy, s.r, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+
+        for (let t = 0; t < Math.PI * 2; t += 0.095) {
+          const wx = s.cx + Math.cos(t) * s.r;
+          const wy = s.cy + Math.sin(t) * s.r;
+          ctx.save();
+          ctx.translate(wx, wy);
+          ctx.rotate(t);
+          const sg = ctx.createLinearGradient(-18, -4, 18, 4);
+          sg.addColorStop(0, "#6d4c2b");
+          sg.addColorStop(0.5, "#a67c52");
+          sg.addColorStop(1, "#5c4030");
+          ctx.fillStyle = sg;
+          ctx.fillRect(-19, -4.5, 38, 9);
+          ctx.strokeStyle = "rgba(40,28,18,0.45)";
+          ctx.strokeRect(-19, -4.5, 38, 9);
+          ctx.restore();
+        }
+      }
+
+      function drawRails() {
+        const drawRail = (radius) => {
+          ctx.strokeStyle = "rgba(0,0,0,0.45)";
+          ctx.lineWidth = 7;
+          ctx.lineCap = "round";
+          ctx.beginPath();
+          ctx.arc(s.cx, s.cy, radius + 0.8, 0, Math.PI * 2);
+          ctx.stroke();
+          const rg = ctx.createRadialGradient(s.cx - 4, s.cy - 4, 2, s.cx, s.cy, radius + 8);
+          rg.addColorStop(0, "#c4ccd6");
+          rg.addColorStop(0.45, "#7a8494");
+          rg.addColorStop(1, "#4a525c");
+          ctx.strokeStyle = rg;
+          ctx.lineWidth = 5;
+          ctx.beginPath();
+          ctx.arc(s.cx, s.cy, radius, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.strokeStyle = "rgba(255,255,255,0.65)";
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc(s.cx, s.cy, radius - 1.4, 0, Math.PI * 2);
+          ctx.stroke();
+        };
+        drawRail(s.railRInner);
+        drawRail(s.railROuter);
+      }
+
+      function drawPlatform() {
+        const px = s.cx + Math.cos(s.stAng) * (s.r + 30);
+        const py = s.cy + Math.sin(s.stAng) * (s.r + 30);
+        const tang = s.stAng + Math.PI / 2;
+        ctx.save();
+        ctx.translate(px, py);
+        ctx.rotate(tang);
+        const pw = 216;
+        const ph = 62;
+        const px0 = -pw / 2;
+        const py0 = -ph / 2;
+        const platTop = ctx.createLinearGradient(px0, py0, px0 + pw, py0 + ph);
+        platTop.addColorStop(0, "#b8c0cd");
+        platTop.addColorStop(0.45, "#eef1f6");
+        platTop.addColorStop(1, "#9ca8b8");
+        ctx.fillStyle = platTop;
+        ctx.fillRect(px0, py0, pw, ph);
+        ctx.fillStyle = "rgba(0,0,0,0.04)";
+        ctx.fillRect(px0, py0 + ph - 8, pw, 8);
+        ctx.strokeStyle = "#64748b";
+        ctx.lineWidth = 2;
+        ctx.strokeRect(px0, py0, pw, ph);
+        ctx.strokeStyle = "rgba(255,255,255,0.35)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(px0 + 1, py0 + 1);
+        ctx.lineTo(px0 + pw - 1, py0 + 1);
+        ctx.stroke();
+        for (let tx = px0 + 10; tx < px0 + pw - 14; tx += 26) {
+          ctx.strokeStyle = "rgba(0,0,0,0.055)";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(tx, py0 + 6);
+          ctx.lineTo(tx, py0 + ph - 6);
+          ctx.stroke();
+        }
+        const tactY = py0 + ph - 14;
+        const tactH = 6;
+        const tg = ctx.createLinearGradient(px0 + 10, tactY, px0 + 10, tactY + tactH);
+        tg.addColorStop(0, "#fcd34d");
+        tg.addColorStop(0.5, "#f59e0b");
+        tg.addColorStop(1, "#b45309");
+        ctx.fillStyle = tg;
+        ctx.fillRect(px0 + 10, tactY, pw - 20, tactH);
+        ctx.strokeStyle = "#92400e";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(px0 + 10, tactY, pw - 20, tactH);
+        for (let bx = px0 + 14; bx < px0 + pw - 18; bx += 7) {
+          ctx.fillStyle = "rgba(0,0,0,0.14)";
+          ctx.fillRect(bx, tactY + 1.3, 4.5, tactH - 2.6);
+          ctx.fillStyle = "rgba(255,255,255,0.15)";
+          ctx.fillRect(bx + 0.6, tactY + 1.8, 1.2, tactH - 3.2);
+        }
+        ctx.fillStyle = "rgba(15,23,42,0.22)";
+        ctx.beginPath();
+        ctx.moveTo(px0 - 6, py0 - 4);
+        ctx.quadraticCurveTo(0, py0 - 56, px0 + pw + 6, py0 - 4);
+        ctx.lineTo(px0 + pw + 6, py0 + 2);
+        ctx.lineTo(px0 - 6, py0 + 2);
+        ctx.closePath();
+        ctx.fill();
+        const roofG = ctx.createLinearGradient(px0 - 8, py0 - 44, px0 + pw + 8, py0 - 4);
+        roofG.addColorStop(0, "#172554");
+        roofG.addColorStop(0.35, "#2563eb");
+        roofG.addColorStop(0.7, "#60a5fa");
+        roofG.addColorStop(1, "#1e3a8a");
+        ctx.fillStyle = roofG;
+        ctx.beginPath();
+        ctx.moveTo(px0 - 8, py0 - 6);
+        ctx.quadraticCurveTo(0, py0 - 54, px0 + pw + 8, py0 - 6);
+        ctx.lineTo(px0 + pw + 8, py0 - 2);
+        ctx.lineTo(px0 - 8, py0 - 2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = "#0f172a";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.strokeStyle = "rgba(255,255,255,0.28)";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(px0 - 4, py0 - 5);
+        ctx.quadraticCurveTo(0, py0 - 48, px0 + pw + 4, py0 - 5);
+        ctx.stroke();
+        for (let i = 0; i < 14; i++) {
+          const rx = px0 + 16 + i * 14;
+          ctx.strokeStyle = "rgba(255,255,255,0.12)";
+          ctx.beginPath();
+          ctx.moveTo(rx, py0 - 44);
+          ctx.lineTo(rx + 6, py0 - 8);
+          ctx.stroke();
+        }
+        ctx.fillStyle = "#020617";
+        ctx.fillRect(-44, py0 - 40, 88, 24);
+        ctx.strokeStyle = "#334155";
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(-44, py0 - 40, 88, 24);
+        ctx.fillStyle = "rgba(34,197,94,0.95)";
+        ctx.font = "600 10px ui-monospace, Consolas, monospace";
+        ctx.textAlign = "center";
+        ctx.fillText("Departures · 2 min", 0, py0 - 24);
+        ctx.fillStyle = "rgba(148,163,184,0.9)";
+        ctx.font = "600 8px ui-monospace, Consolas, monospace";
+        ctx.fillText("Circle line", 0, py0 - 14);
+        ctx.textAlign = "start";
+        for (const sx of [-68, 0, 68]) {
+          const colG = ctx.createLinearGradient(sx - 4, py0, sx + 4, py0 + ph);
+          colG.addColorStop(0, "#f1f5f9");
+          colG.addColorStop(1, "#cbd5e1");
+          ctx.fillStyle = colG;
+          ctx.fillRect(sx - 4, py0, 8, ph);
+          ctx.strokeStyle = "#94a3b8";
+          ctx.strokeRect(sx - 4, py0, 8, ph);
+        }
+        const gGlass = ctx.createLinearGradient(px0, py0 + 6, px0 + pw, py0 + ph);
+        gGlass.addColorStop(0, "rgba(226,236,248,0.34)");
+        gGlass.addColorStop(0.5, "rgba(160,190,220,0.16)");
+        gGlass.addColorStop(1, "rgba(130,165,198,0.12)");
+        ctx.fillStyle = gGlass;
+        ctx.fillRect(px0 + 12, py0 + 5, pw - 24, ph - 20);
+        ctx.strokeStyle = "rgba(255,255,255,0.32)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(px0 + 12, py0 + 5, pw - 24, ph - 20);
+        ctx.strokeStyle = "rgba(255,255,255,0.45)";
+        ctx.beginPath();
+        ctx.moveTo(px0 + 18, py0 + 10);
+        ctx.lineTo(px0 + 28, py0 + ph - 14);
+        ctx.stroke();
+        const benchG = ctx.createLinearGradient(px0 + 40, py0 + 8, px0 + pw - 40, py0 + 22);
+        benchG.addColorStop(0, "#92400e");
+        benchG.addColorStop(0.5, "#b45309");
+        benchG.addColorStop(1, "#78350f");
+        ctx.fillStyle = benchG;
+        ctx.fillRect(px0 + 38, py0 + 10, pw - 76, 12);
+        ctx.strokeStyle = "#451a03";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(px0 + 38, py0 + 10, pw - 76, 12);
+        for (let bx = px0 + 42; bx < px0 + pw - 42; bx += 28) {
+          ctx.strokeStyle = "rgba(0,0,0,0.15)";
+          ctx.beginPath();
+          ctx.moveTo(bx, py0 + 10);
+          ctx.lineTo(bx, py0 + 22);
+          ctx.stroke();
+        }
+        ctx.fillStyle = "#475569";
+        ctx.fillRect(px0 + 46, py0 + 22, 8, 10);
+        ctx.fillRect(px0 + pw / 2 - 4, py0 + 22, 8, 10);
+        ctx.fillRect(px0 + pw - 54, py0 + 22, 8, 10);
+        ctx.fillStyle = "rgba(255,255,255,0.85)";
+        ctx.font = "600 11px Segoe UI, Arial";
+        ctx.textAlign = "center";
+        ctx.fillText("PLATFORM", 0, py0 + 38);
+        ctx.textAlign = "start";
+        ctx.restore();
+      }
+
+      function pathRoundRect(ctx2, x, y, w, h, r) {
+        const rr = Math.min(r, w * 0.5, h * 0.5);
+        ctx2.moveTo(x + rr, y);
+        ctx2.lineTo(x + w - rr, y);
+        ctx2.arcTo(x + w, y, x + w, y + rr, rr);
+        ctx2.lineTo(x + w, y + h - rr);
+        ctx2.arcTo(x + w, y + h, x + w - rr, y + h, rr);
+        ctx2.lineTo(x + rr, y + h);
+        ctx2.arcTo(x, y + h, x, y + h - rr, rr);
+        ctx2.lineTo(x, y + rr);
+        ctx2.arcTo(x, y, x + rr, y, rr);
+        ctx2.closePath();
+      }
+
+      function drawPerson(p, time) {
+        const jacket = p.jacket || "#5a6d8c";
+        const pants = p.pants || "#3d4f63";
+        const skin = p.skin || "#e8c4a8";
+        const sc = p.scale || 1;
+        const bob = Math.sin((p.bob || 0) + time * 7) * (p.boarding ? 0.35 : 1.1);
+        const stride = p.boarding ? Math.sin(time * 15 + (p.bob || 0)) * 4 : Math.sin(time * 5 + (p.bob || 0)) * 1.5;
+        const armSwing = Math.sin(time * (p.boarding ? 14 : 5) + (p.bob || 0)) * (p.boarding ? 0.45 : 0.12);
+        let ang = p.boarding
+          ? Math.atan2((p.ty ?? p.y) - p.y, (p.tx ?? p.x) - p.x)
+          : Math.atan2(s.cy - p.y, s.cx - p.x);
+        ctx.save();
+        ctx.translate(p.x, p.y + bob);
+        ctx.rotate(ang + Math.PI / 2);
+        ctx.scale(sc, sc);
+        ctx.fillStyle = "rgba(5,8,12,0.32)";
+        ctx.beginPath();
+        ctx.ellipse(0, 12, 10, 3.8, 0, 0, Math.PI * 2);
+        ctx.fill();
+        const shoeL = -4.8 - stride * 0.08;
+        const shoeR = 0.3 + stride * 0.08;
+        ctx.fillStyle = "#1c1917";
+        ctx.beginPath();
+        pathRoundRect(ctx, shoeL, 12.5, 5, 2.2, 1);
+        pathRoundRect(ctx, shoeR, 12.5, 5, 2.2, 1);
+        ctx.fill();
+        ctx.fillStyle = pants;
+        ctx.fillRect(shoeL + 0.3, 5.5, 4.4, 8);
+        ctx.fillRect(shoeR + 0.3, 5.5, 4.4, 8);
+        const pg = ctx.createLinearGradient(-6, 5, 6, 14);
+        pg.addColorStop(0, pants);
+        pg.addColorStop(1, "rgba(0,0,0,0.22)");
+        ctx.fillStyle = pg;
+        ctx.fillRect(shoeL + 0.3, 8, 4.4, 5.5);
+        ctx.fillRect(shoeR + 0.3, 8, 4.4, 5.5);
+        ctx.fillStyle = jacket;
+        ctx.beginPath();
+        pathRoundRect(ctx, -7.5, -10, 15, 17.5, 3.2);
+        ctx.fill();
+        ctx.fillStyle = "rgba(0,0,0,0.14)";
+        ctx.beginPath();
+        pathRoundRect(ctx, -7.5, -10, 15, 8.5, 3.2);
+        ctx.fill();
+        ctx.save();
+        ctx.translate(-9.5, -2);
+        ctx.rotate(-armSwing);
+        ctx.fillStyle = jacket;
+        ctx.beginPath();
+        pathRoundRect(ctx, 0, -4, 4.5, 13, 2);
+        ctx.fill();
+        ctx.restore();
+        ctx.save();
+        ctx.translate(9.5, -2);
+        ctx.rotate(armSwing);
+        ctx.fillStyle = jacket;
+        ctx.beginPath();
+        pathRoundRect(ctx, -4.5, -4, 4.5, 13, 2);
+        ctx.fill();
+        ctx.restore();
+        ctx.strokeStyle = "rgba(0,0,0,0.16)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        pathRoundRect(ctx, -7.5, -10, 15, 17.5, 3.2);
+        ctx.stroke();
+        ctx.fillStyle = skin;
+        ctx.beginPath();
+        ctx.arc(0, -12, 5.6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(60,40,30,0.12)";
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+        if (p.hair) {
+          ctx.fillStyle = p.hair;
+          ctx.beginPath();
+          ctx.arc(0, -13.2, 6.2, Math.PI * 1.08, Math.PI * 1.92);
+          ctx.lineTo(5.2, -9.5);
+          ctx.lineTo(-5.2, -9.5);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.fillStyle = "#0f172a";
+        ctx.beginPath();
+        ctx.arc(-2.3, -11.9, 0.9, 0, Math.PI * 2);
+        ctx.arc(2.3, -11.9, 0.9, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "rgba(255,255,255,0.4)";
+        ctx.beginPath();
+        ctx.arc(-2.55, -12.15, 0.32, 0, Math.PI * 2);
+        ctx.arc(1.95, -12.15, 0.32, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(0,0,0,0.2)";
+        ctx.lineWidth = 0.6;
+        ctx.beginPath();
+        ctx.arc(-2.3, -11.9, 0.9, 0, Math.PI * 2);
+        ctx.arc(2.3, -11.9, 0.9, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawWheelToy(wx, wy, swayY) {
+        const y = wy + swayY * 0.014;
+        const rg = ctx.createRadialGradient(wx - 1.8, y - 1.8, 1, wx, y, 5.4);
+        rg.addColorStop(0, "#6b7280");
+        rg.addColorStop(0.55, "#2d3238");
+        rg.addColorStop(1, "#0f1114");
+        ctx.fillStyle = rg;
+        ctx.beginPath();
+        ctx.arc(wx, y, 5.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(255,255,255,0.28)";
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.arc(wx - 1.2, y - 1.2, 4.8, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.strokeStyle = "#1f2937";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(wx, y, 5.2, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = "#374151";
+        ctx.beginPath();
+        ctx.arc(wx, y, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#111827";
+        ctx.beginPath();
+        ctx.arc(wx, y, 1, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      function drawBogieToy(cx, swayY) {
+        const yOff = swayY * 0.014;
+        ctx.fillStyle = "rgba(0,0,0,0.2)";
+        ctx.beginPath();
+        ctx.ellipse(cx, 10 + yOff, 14, 3.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        const fg = ctx.createLinearGradient(cx - 14, -8, cx + 14, 8);
+        fg.addColorStop(0, "#1e293b");
+        fg.addColorStop(0.5, "#334155");
+        fg.addColorStop(1, "#1e293b");
+        ctx.fillStyle = fg;
+        ctx.fillRect(cx - 14, -8 + yOff, 28, 16);
+        ctx.strokeStyle = "rgba(0,0,0,0.35)";
+        ctx.strokeRect(cx - 14, -8 + yOff, 28, 16);
+        ctx.strokeStyle = "rgba(255,255,255,0.06)";
+        ctx.beginPath();
+        ctx.moveTo(cx - 11, yOff);
+        ctx.lineTo(cx + 11, yOff);
+        ctx.stroke();
+        drawWheelToy(cx, -7, swayY);
+        drawWheelToy(cx, 7, swayY);
+      }
+
+      function drawCoupler(endX) {
+        ctx.fillStyle = "#374151";
+        ctx.fillRect(endX - 2.5, -7, 5, 14);
+        const cg = ctx.createRadialGradient(endX - 2, 0, 1, endX, 0, 5);
+        cg.addColorStop(0, "#d1d5db");
+        cg.addColorStop(1, "#6b7280");
+        ctx.fillStyle = cg;
+        ctx.beginPath();
+        ctx.arc(endX, -5.5, 3.2, 0, Math.PI * 2);
+        ctx.arc(endX, 5.5, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#4b5563";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+
+      function drawWagonBody(hasCabin, swayRad, carIndex, wagonsCount) {
+        const RED_D = "#b71c1c";
+        const RED = "#e53935";
+        const RED_HI = "#ff6f60";
+        const WHITE = "#f5f5f7";
+        const UNDER = "#18181b";
+
+        const w = 62;
+        const h = 23;
+        const x0 = -w / 2;
+        const y0 = -h / 2;
+        const swayY = swayRad;
+
+        ctx.fillStyle = "rgba(8,10,14,0.18)";
+        ctx.beginPath();
+        ctx.ellipse(0, 13, w * 0.48, 11, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        drawBogieToy(-16, swayY);
+        drawBogieToy(16, swayY);
+
+        const yWhite = y0 + h * 0.44;
+        const yBlack = y0 + h * 0.71;
+
+        const ug = ctx.createLinearGradient(x0, yBlack, x0, y0 + h);
+        ug.addColorStop(0, "#0a0a0c");
+        ug.addColorStop(1, "#27272a");
+        ctx.fillStyle = ug;
+        ctx.beginPath();
+        pathRoundRect(ctx, x0 + 3, yBlack - 1, w - 6, y0 + h - yBlack + 2, 2.5);
+        ctx.fill();
+
+        const wg = ctx.createLinearGradient(x0, yWhite, x0, yBlack);
+        wg.addColorStop(0, "#ffffff");
+        wg.addColorStop(1, "#d4d4d8");
+        ctx.fillStyle = wg;
+        ctx.fillRect(x0 + 4, yWhite, w - 8, yBlack - yWhite);
+
+        const rg = ctx.createLinearGradient(x0 + w * 0.25, y0, x0 + w * 0.75, yWhite);
+        rg.addColorStop(0, RED_D);
+        rg.addColorStop(0.35, RED);
+        rg.addColorStop(0.65, RED_HI);
+        rg.addColorStop(1, RED_D);
+        ctx.fillStyle = rg;
+        ctx.beginPath();
+        pathRoundRect(ctx, x0 + 2, y0 + 2, w - 4, yWhite - y0 - 2, 4.5);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(0,0,0,0.28)";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        pathRoundRect(ctx, x0 + 2, y0 + 2, w - 4, yWhite - y0 - 2, 4.5);
+        ctx.stroke();
+
+        ctx.strokeStyle = "rgba(255,255,255,0.35)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x0 + 10, y0 + 6);
+        ctx.lineTo(x0 + w - 10, y0 + 6);
+        ctx.stroke();
+
+        ctx.strokeStyle = "rgba(192,198,210,0.9)";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(x0 + 8, y0 + 3);
+        ctx.lineTo(x0 + w - 8, y0 + 3);
+        ctx.stroke();
+
+        const tailEnd = carIndex === wagonsCount - 1;
+        const cabAtFront = !tailEnd;
+
+        function glassTrap(ax, ay1, ax2, ay2, ax3, ay3, ax4, ay4, flip) {
+          const gg = ctx.createLinearGradient(ax, ay1, ax + (flip ? -14 : 14), ay2);
+          gg.addColorStop(0, "rgba(40,55,72,0.95)");
+          gg.addColorStop(0.45, "rgba(120,160,200,0.45)");
+          gg.addColorStop(1, "rgba(25,35,48,0.92)");
+          ctx.fillStyle = gg;
+          ctx.beginPath();
+          ctx.moveTo(ax, ay1);
+          ctx.lineTo(ax2, ay2);
+          ctx.lineTo(ax3, ay3);
+          ctx.lineTo(ax4, ay4);
+          ctx.closePath();
+          ctx.fill();
+          ctx.strokeStyle = "rgba(255,255,255,0.2)";
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+
+        if (hasCabin && cabAtFront) {
+          glassTrap(x0 + w - 3, y0 + 4, x0 + w + 10, y0 + h * 0.38, x0 + w + 10, y0 + h * 0.62, x0 + w - 3, y0 + h - 4, false);
+          ctx.fillStyle = "rgba(255,255,255,0.25)";
+          ctx.fillRect(x0 + w + 2, y0 + h * 0.42, 5, 2.5);
+        } else if (hasCabin && !cabAtFront) {
+          glassTrap(x0 + 3, y0 + 4, x0 - 10, y0 + h * 0.38, x0 - 10, y0 + h * 0.62, x0 + 3, y0 + h - 4, true);
+          ctx.fillStyle = "rgba(255,255,255,0.25)";
+          ctx.fillRect(x0 - 7, y0 + h * 0.42, 5, 2.5);
+        }
+
+        if (!hasCabin) {
+          for (let wx = x0 + 10; wx < x0 + w - 18; wx += 12) {
+            const vg = ctx.createLinearGradient(wx, yWhite, wx + 9, yBlack);
+            vg.addColorStop(0, "rgba(55,75,95,0.9)");
+            vg.addColorStop(0.5, "rgba(140,180,220,0.35)");
+            vg.addColorStop(1, "rgba(35,50,65,0.95)");
+            ctx.fillStyle = vg;
+            ctx.fillRect(wx, yWhite + 2, 10, yBlack - yWhite - 4);
+            ctx.strokeStyle = "#2d3e50";
+            ctx.strokeRect(wx, yWhite + 2, 10, yBlack - yWhite - 4);
+            ctx.fillStyle = "rgba(255,255,255,0.4)";
+            ctx.fillRect(wx + 1.5, yWhite + 3, 2, yBlack - yWhite - 7);
+          }
+        }
+
+        ctx.strokeStyle = "rgba(255,255,255,0.55)";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(x0 + 6, yWhite);
+        ctx.lineTo(x0 + w - 6, yWhite);
+        ctx.stroke();
+
+        drawCoupler(x0);
+        drawCoupler(x0 + w);
+
+        if (carIndex < wagonsCount - 1) {
+          ctx.strokeStyle = "#64748b";
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.moveTo(x0, 0);
+          ctx.lineTo(x0 - 10, 0);
+          ctx.stroke();
+          ctx.strokeStyle = "#334155";
+          ctx.lineWidth = 1.2;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(x0 - 2, 0);
+          ctx.lineTo(x0 - 10, 0);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
+
+      const draw = () => {
+        const time = performance.now() / 1000;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        const headX = s.cx + Math.cos(s.ang) * s.r;
+        const headY = s.cy + Math.sin(s.ang) * s.r;
+        const cx = s.camX ?? headX;
+        const cy = s.camY ?? headY;
+
+        ctx.save();
+        ctx.translate(canvas.width / 2 - cx, canvas.height / 2 - cy);
+
+        drawGrass();
+        drawBallastAndSleepers();
+        drawRails();
+        drawPlatform();
+
+        for (let i = s.wagons - 1; i >= 0; i--) {
+          const a = s.ang - i * s.spacing;
+          const x = s.cx + Math.cos(a) * s.r;
+          const y = s.cy + Math.sin(a) * s.r;
+          const swayDeg = s.swayZ[i] ?? 0;
+          const hasCabin = i === 0 || i === s.wagons - 1;
+          ctx.save();
+          ctx.translate(x, y);
+          ctx.rotate(a + Math.PI / 2 + swayDeg * Math.PI / 180);
+          drawWagonBody(hasCabin, swayDeg, i, s.wagons);
+          ctx.restore();
+        }
+
+        s.waiting.forEach((p) => drawPerson(p, time));
+
+        ctx.restore();
+      };
+
+      let last = performance.now();
+      const frame = (now) => { const dt = Math.min(0.033, (now - last) / 1000); last = now; update(dt); draw(); requestAnimationFrame(frame); };
+      requestAnimationFrame(frame);
+    }
+
+    (async function boot() {
+      const status = document.getElementById("status");
+      const container = document.getElementById("unity-container");
+      const canvas = document.getElementById("unity-canvas");
+      const config = { dataUrl: "Build/Build.data", frameworkUrl: "Build/Build.framework.js", codeUrl: "Build/Build.wasm", streamingAssetsUrl: "StreamingAssets", companyName: "Local", productName: "TrainPrototype", productVersion: "0.1" };
+      try {
+        const response = await fetch("Build/Build.loader.js", { method: "GET" });
+        if (!response.ok) throw new Error("Unity loader not found");
+        const script = document.createElement("script");
+        script.src = "Build/Build.loader.js";
+        script.onload = () => createUnityInstance(canvas, config, (p) => status.textContent = `Loading... ${Math.round(p * 100)}%`)
+          .then(() => { container.style.display = "block"; status.textContent = "Unity WebGL ready"; })
+          .catch((err) => { status.textContent = "Failed to start Unity build: " + err; startFallback(); });
+        script.onerror = () => { status.textContent = "Failed to load Unity loader script."; startFallback(); };
+        document.body.appendChild(script);
+      } catch (e) {
+        startFallback();
+      }
+    })();
+  </script>
+</body>
+</html>
